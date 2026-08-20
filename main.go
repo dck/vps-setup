@@ -67,8 +67,9 @@ type stepState struct {
 }
 
 type verifyAuth struct {
-	Signers []ssh.Signer
-	Source  string
+	Signers      []ssh.Signer
+	Source       string
+	IdentityFile string
 }
 
 func main() {
@@ -167,7 +168,7 @@ func main() {
 
 	printSection("Done")
 	successf("Server provisioned successfully.")
-	printField("SSH command", sshCommand(username, displayHost, displayPort))
+	printField("SSH command", sshCommand(username, displayHost, displayPort, auth.IdentityFile))
 }
 
 func prompt(r *bufio.Reader, label string) string {
@@ -360,7 +361,7 @@ func resolveVerifyAuth(pubKeyPath, pubKeyData string) (verifyAuth, error) {
 	if err != nil {
 		return verifyAuth{}, err
 	}
-	return verifyAuth{Signers: []ssh.Signer{signer}, Source: privKeyPath}, nil
+	return verifyAuth{Signers: []ssh.Signer{signer}, Source: privKeyPath, IdentityFile: privKeyPath}, nil
 }
 
 func agentSignerFor(pubKey ssh.PublicKey) (ssh.Signer, bool) {
@@ -691,11 +692,15 @@ func printPlan(host, username, pubKeyPath string) {
 	printPlanItem(5, "Verify login and clean up the backup")
 }
 
-func sshCommand(user, host, port string) string {
-	if port == "" || port == "22" {
-		return fmt.Sprintf("ssh %s@%s", user, host)
+func sshCommand(user, host, port, identityFile string) string {
+	args := []string{"ssh"}
+	if identityFile != "" {
+		args = append(args, "-i", identityFile)
 	}
-	return fmt.Sprintf("ssh -p %s %s@%s", port, user, host)
+	if port != "" && port != "22" {
+		args = append(args, "-p", port)
+	}
+	return strings.Join(append(args, user+"@"+host), " ")
 }
 
 func validPort(port string) bool {
