@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,6 +19,14 @@ import (
 )
 
 const stepLabelWidth = 44
+
+const (
+	sshdConfigPath = "/etc/ssh/sshd_config"
+	sshdBackupPath = sshdConfigPath + ".bak"
+	sshdDropInDir  = "/etc/ssh/sshd_config.d"
+	sshdDropInPath = sshdDropInDir + "/00-vps-setup.conf"
+	sshdBinary     = "$(command -v sshd || echo /usr/sbin/sshd)"
+)
 
 const (
 	ansiReset  = "\033[0m"
@@ -96,7 +105,7 @@ func main() {
 	})
 
 	mustStep("Back up sshd_config", func() error {
-		return run(rootClient, "cp /etc/ssh/sshd_config /etc/ssh/sshd_config.bak")
+		return run(rootClient, fmt.Sprintf("cp %s %s", sshdConfigPath, sshdBackupPath))
 	})
 
 	mustStep("Harden sshd_config", func() error {
@@ -104,7 +113,11 @@ func main() {
 	})
 
 	mustStep("Validate sshd_config", func() error {
-		return run(rootClient, "sshd -t")
+		return run(rootClient, sshdBinary+" -t")
+	})
+
+	mustStep("Verify effective sshd config", func() error {
+		return verifyEffectiveSSHConfig(rootClient, username)
 	})
 
 	mustStep("Restart SSH service", func() error {
@@ -130,9 +143,9 @@ func main() {
 	defer newClient.Close()
 
 	cleanupStep := beginStep("Remove sshd backup")
-	if err := runSudo(newClient, userPass, "rm /etc/ssh/sshd_config.bak"); err != nil {
+	if err := runSudo(newClient, userPass, "rm "+sshdBackupPath); err != nil {
 		cleanupStep.warn()
-		warnf("Provisioning succeeded, but /etc/ssh/sshd_config.bak is still present: %v", err)
+		warnf("Provisioning succeeded, but %s is still present: %v", sshdBackupPath, err)
 	} else {
 		cleanupStep.succeed()
 	}
@@ -361,27 +374,79 @@ func installPublicKey(client *ssh.Client, username, pubKeyData string) error {
 	return nil
 }
 
-func hardenSSHConfig(client *ssh.Client, username string) error {
-	settings := []sshDirective{
+func hardeningDirectives(username string) []sshDirective {
+	return []sshDirective{
 		{Key: "PermitRootLogin", Value: "no"},
 		{Key: "PasswordAuthentication", Value: "no"},
-		{Key: "ChallengeResponseAuthentication", Value: "no"},
+		{Key: "KbdInteractiveAuthentication", Value: "no"},
 		{Key: "UsePAM", Value: "no"},
 		{Key: "PubkeyAuthentication", Value: "yes"},
 		{Key: "AllowUsers", Value: username},
 		{Key: "X11Forwarding", Value: "no"},
 		{Key: "MaxAuthTries", Value: "3"},
 	}
+}
 
-	for _, setting := range settings {
+func hardenSSHConfig(client *ssh.Client, username string) error {
+	directives := hardeningDirectives(username)
+
+	if sshdUsesDropIns(client) {
+		var block strings.Builder
+		for _, directive := range directives {
+			fmt.Fprintf(&block, "%s %s\n", directive.Key, directive.Value)
+		}
+
+		return run(client, fmt.Sprintf(
+			"mkdir -p %s && printf '%%s' %s > %s && chmod 644 %s",
+			sshdDropInDir, shellQuote(block.String()), sshdDropInPath, sshdDropInPath,
+		))
+	}
+
+	for _, directive := range directives {
 		cmd := fmt.Sprintf(
-			`sed -i '/^\s*#\?\s*%s\b/d' /etc/ssh/sshd_config && printf '%%s\n' %s >> /etc/ssh/sshd_config`,
-			setting.Key,
-			shellQuote(fmt.Sprintf("%s %s", setting.Key, setting.Value)),
+			`sed -i '/^\s*#\?\s*%s\b/d' %s && printf '%%s\n' %s >> %s`,
+			directive.Key,
+			sshdConfigPath,
+			shellQuote(fmt.Sprintf("%s %s", directive.Key, directive.Value)),
+			sshdConfigPath,
 		)
 		if err := run(client, cmd); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func sshdUsesDropIns(client *ssh.Client) bool {
+	pattern := `^[[:space:]]*Include[[:space:]]+` + regexp.QuoteMeta(sshdDropInDir) + `/`
+	return run(client, fmt.Sprintf("grep -qE %s %s", shellQuote(pattern), sshdConfigPath)) == nil
+}
+
+func verifyEffectiveSSHConfig(client *ssh.Client, username string) error {
+	out, err := runOutput(client, sshdBinary+" -T")
+	if err != nil {
+		return err
+	}
+
+	effective := map[string][]string{}
+	for _, line := range strings.Split(out, "\n") {
+		key, value, found := strings.Cut(strings.TrimSpace(line), " ")
+		if !found {
+			continue
+		}
+		key = strings.ToLower(key)
+		effective[key] = append(effective[key], value)
+	}
+
+	for _, directive := range hardeningDirectives(username) {
+		values := effective[strings.ToLower(directive.Key)]
+		if slices.Contains(values, directive.Value) {
+			continue
+		}
+		return fmt.Errorf(
+			"sshd reports %s = %q but %q was requested; a drop-in under %s or an earlier directive in %s is overriding it",
+			directive.Key, strings.Join(values, ", "), directive.Value, sshdDropInDir, sshdConfigPath,
+		)
 	}
 	return nil
 }
@@ -406,6 +471,27 @@ func run(client *ssh.Client, cmd string) error {
 		return fmt.Errorf("running %q: %w\nremote output:\n%s", cmd, err, message)
 	}
 	return nil
+}
+
+func runOutput(client *ssh.Client, cmd string) (string, error) {
+	sess, err := client.NewSession()
+	if err != nil {
+		return "", fmt.Errorf("creating session: %w", err)
+	}
+	defer sess.Close()
+
+	var stderr strings.Builder
+	sess.Stderr = &stderr
+
+	out, err := sess.Output(cmd)
+	if err != nil {
+		message := strings.TrimSpace(stderr.String())
+		if message == "" {
+			return "", fmt.Errorf("running %q: %w", cmd, err)
+		}
+		return "", fmt.Errorf("running %q: %w\nremote output:\n%s", cmd, err, message)
+	}
+	return string(out), nil
 }
 
 func runSudo(client *ssh.Client, password, cmd string) error {
@@ -438,7 +524,10 @@ func runSudo(client *ssh.Client, password, cmd string) error {
 }
 
 func rollback(client *ssh.Client) error {
-	cmd := fmt.Sprintf("cp /etc/ssh/sshd_config.bak /etc/ssh/sshd_config && %s", restartSSHServiceCommand())
+	cmd := fmt.Sprintf(
+		"rm -f %s && cp %s %s && %s",
+		sshdDropInPath, sshdBackupPath, sshdConfigPath, restartSSHServiceCommand(),
+	)
 	return run(client, cmd)
 }
 
