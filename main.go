@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/term"
 )
 
@@ -59,6 +61,11 @@ type stepState struct {
 	start time.Time
 }
 
+type verifyAuth struct {
+	Signers []ssh.Signer
+	Source  string
+}
+
 func main() {
 	reader := bufio.NewReader(os.Stdin)
 
@@ -73,6 +80,9 @@ func main() {
 
 	pubKeyPath, pubKeyData := pickPubKey(reader)
 	infof("Using SSH key: %s", pubKeyPath)
+
+	auth := mustResolveVerifyAuth(pubKeyPath, pubKeyData)
+	infof("Verifying the new user login with: %s", auth.Source)
 
 	printPlan(host, username, pubKeyPath)
 	confirm(reader, "Proceed with provisioning")
@@ -92,8 +102,7 @@ func main() {
 	})
 
 	mustStep("Set user password", func() error {
-		userLine := fmt.Sprintf("%s:%s", username, userPass)
-		return run(rootClient, fmt.Sprintf("printf '%%s\\n' %s | chpasswd", shellQuote(userLine)))
+		return runStdin(rootClient, "chpasswd", fmt.Sprintf("%s:%s\n", username, userPass))
 	})
 
 	mustStep("Add user to sudo group", func() error {
@@ -125,7 +134,7 @@ func main() {
 	})
 
 	verifyStep := beginStep("Verify new user SSH login")
-	newClient, err := sshConnectWithKey(host, username, strings.TrimSuffix(pubKeyPath, ".pub"))
+	newClient, err := sshConnectWithSigners(host, username, auth.Signers)
 	if err != nil {
 		verifyStep.fail()
 		warnf("Verification failed; attempting rollback of sshd_config.")
@@ -319,35 +328,92 @@ func normalizeHost(input string) (string, string, string) {
 	return "", "", ""
 }
 
-func sshConnectWithKey(host, user, privKeyPath string) (*ssh.Client, error) {
+func mustResolveVerifyAuth(pubKeyPath, pubKeyData string) verifyAuth {
+	auth, err := resolveVerifyAuth(pubKeyPath, pubKeyData)
+	fatal(err, "resolving the key used to verify the new user login")
+	return auth
+}
+
+func resolveVerifyAuth(pubKeyPath, pubKeyData string) (verifyAuth, error) {
+	pubKey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(pubKeyData))
+	if err != nil {
+		return verifyAuth{}, fmt.Errorf("parsing public key %s: %w", pubKeyPath, err)
+	}
+
+	if signer, ok := agentSignerFor(pubKey); ok {
+		return verifyAuth{Signers: []ssh.Signer{signer}, Source: "ssh-agent"}, nil
+	}
+
+	privKeyPath := strings.TrimSuffix(pubKeyPath, ".pub")
 	keyData, err := os.ReadFile(privKeyPath)
 	if err != nil {
-		return nil, fmt.Errorf("reading private key %s: %w", privKeyPath, err)
+		return verifyAuth{}, fmt.Errorf("no matching key in ssh-agent and no readable private key at %s: %w", privKeyPath, err)
 	}
 
-	signer, err := ssh.ParsePrivateKey(keyData)
+	signer, err := parseSigner(privKeyPath, keyData)
 	if err != nil {
-		var passphraseMissing *ssh.PassphraseMissingError
-		if !errors.As(err, &passphraseMissing) {
-			return nil, fmt.Errorf("parsing private key %s: %w", privKeyPath, err)
-		}
+		return verifyAuth{}, err
+	}
+	return verifyAuth{Signers: []ssh.Signer{signer}, Source: privKeyPath}, nil
+}
 
-		fmt.Printf("%s: ", promptLabel(fmt.Sprintf("Private key passphrase for %s", privKeyPath)))
-		passBytes, err2 := term.ReadPassword(int(os.Stdin.Fd()))
-		fmt.Println()
-		if err2 != nil {
-			return nil, fmt.Errorf("reading private key passphrase: %w", err2)
-		}
+func agentSignerFor(pubKey ssh.PublicKey) (ssh.Signer, bool) {
+	socket := os.Getenv("SSH_AUTH_SOCK")
+	if socket == "" {
+		return nil, false
+	}
 
-		signer, err = ssh.ParsePrivateKeyWithPassphrase(keyData, passBytes)
-		if err != nil {
-			return nil, fmt.Errorf("parsing private key with passphrase: %w", err)
+	conn, err := net.Dial("unix", socket)
+	if err != nil {
+		return nil, false
+	}
+
+	signers, err := agent.NewClient(conn).Signers()
+	if err != nil {
+		conn.Close()
+		return nil, false
+	}
+
+	wanted := pubKey.Marshal()
+	for _, signer := range signers {
+		if bytes.Equal(signer.PublicKey().Marshal(), wanted) {
+			return signer, true
 		}
 	}
 
+	conn.Close()
+	return nil, false
+}
+
+func parseSigner(privKeyPath string, keyData []byte) (ssh.Signer, error) {
+	signer, err := ssh.ParsePrivateKey(keyData)
+	if err == nil {
+		return signer, nil
+	}
+
+	var passphraseMissing *ssh.PassphraseMissingError
+	if !errors.As(err, &passphraseMissing) {
+		return nil, fmt.Errorf("parsing private key %s: %w", privKeyPath, err)
+	}
+
+	fmt.Printf("%s: ", promptLabel(fmt.Sprintf("Private key passphrase for %s", privKeyPath)))
+	passBytes, readErr := term.ReadPassword(int(os.Stdin.Fd()))
+	fmt.Println()
+	if readErr != nil {
+		return nil, fmt.Errorf("reading private key passphrase: %w", readErr)
+	}
+
+	signer, err = ssh.ParsePrivateKeyWithPassphrase(keyData, passBytes)
+	if err != nil {
+		return nil, fmt.Errorf("parsing private key %s with passphrase: %w", privKeyPath, err)
+	}
+	return signer, nil
+}
+
+func sshConnectWithSigners(host, user string, signers []ssh.Signer) (*ssh.Client, error) {
 	cfg := &ssh.ClientConfig{
 		User:            user,
-		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
+		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signers...)},
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 		Timeout:         10 * time.Second,
 	}
@@ -379,7 +445,6 @@ func hardeningDirectives(username string) []sshDirective {
 		{Key: "PermitRootLogin", Value: "no"},
 		{Key: "PasswordAuthentication", Value: "no"},
 		{Key: "KbdInteractiveAuthentication", Value: "no"},
-		{Key: "UsePAM", Value: "no"},
 		{Key: "PubkeyAuthentication", Value: "yes"},
 		{Key: "AllowUsers", Value: username},
 		{Key: "X11Forwarding", Value: "no"},
@@ -461,6 +526,26 @@ func run(client *ssh.Client, cmd string) error {
 		return fmt.Errorf("creating session: %w", err)
 	}
 	defer sess.Close()
+
+	out, err := sess.CombinedOutput(cmd)
+	if err != nil {
+		message := strings.TrimSpace(string(out))
+		if message == "" {
+			return fmt.Errorf("running %q: %w", cmd, err)
+		}
+		return fmt.Errorf("running %q: %w\nremote output:\n%s", cmd, err, message)
+	}
+	return nil
+}
+
+func runStdin(client *ssh.Client, cmd, stdin string) error {
+	sess, err := client.NewSession()
+	if err != nil {
+		return fmt.Errorf("creating session: %w", err)
+	}
+	defer sess.Close()
+
+	sess.Stdin = strings.NewReader(stdin)
 
 	out, err := sess.CombinedOutput(cmd)
 	if err != nil {
