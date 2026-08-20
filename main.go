@@ -30,6 +30,11 @@ const (
 	sshdBinary     = "$(command -v sshd || echo /usr/sbin/sshd)"
 )
 
+const addToSudoGroupCmd = `if getent group sudo >/dev/null; then group=sudo; ` +
+	`elif getent group wheel >/dev/null; then group=wheel; ` +
+	`else echo 'neither a sudo nor a wheel group exists on this host' >&2; exit 1; fi; ` +
+	`usermod -aG "$group" %s`
+
 const (
 	ansiReset  = "\033[0m"
 	ansiBold   = "\033[1m"
@@ -97,16 +102,17 @@ func main() {
 	})
 	defer rootClient.Close()
 
-	mustStep(fmt.Sprintf("Create user %s", username), func() error {
-		return run(rootClient, fmt.Sprintf("useradd -m -s /bin/bash %s", shellQuote(username)))
+	mustStep(fmt.Sprintf("Ensure user %s exists", username), func() error {
+		quoted := shellQuote(username)
+		return run(rootClient, fmt.Sprintf("id -u %s >/dev/null 2>&1 || useradd -m -s /bin/bash %s", quoted, quoted))
 	})
 
 	mustStep("Set user password", func() error {
 		return runStdin(rootClient, "chpasswd", fmt.Sprintf("%s:%s\n", username, userPass))
 	})
 
-	mustStep("Add user to sudo group", func() error {
-		return run(rootClient, fmt.Sprintf("usermod -aG sudo %s", shellQuote(username)))
+	mustStep("Ensure sudo group membership", func() error {
+		return run(rootClient, fmt.Sprintf(addToSudoGroupCmd, shellQuote(username)))
 	})
 
 	mustStep("Install selected SSH key", func() error {
@@ -114,7 +120,7 @@ func main() {
 	})
 
 	mustStep("Back up sshd_config", func() error {
-		return run(rootClient, fmt.Sprintf("cp %s %s", sshdConfigPath, sshdBackupPath))
+		return run(rootClient, fmt.Sprintf("cp -n %s %s", sshdConfigPath, sshdBackupPath))
 	})
 
 	mustStep("Harden sshd_config", func() error {
@@ -424,9 +430,12 @@ func installPublicKey(client *ssh.Client, username, pubKeyData string) error {
 	sshDir := fmt.Sprintf("/home/%s/.ssh", username)
 	authKeys := sshDir + "/authorized_keys"
 
+	key := shellQuote(strings.TrimSpace(pubKeyData))
+
 	commands := []string{
 		fmt.Sprintf("mkdir -p %s", shellQuote(sshDir)),
-		fmt.Sprintf("printf '%%s\\n' %s > %s", shellQuote(strings.TrimSpace(pubKeyData)), shellQuote(authKeys)),
+		fmt.Sprintf("touch %s", shellQuote(authKeys)),
+		fmt.Sprintf("grep -qxF %s %s || printf '%%s\\n' %s >> %s", key, shellQuote(authKeys), key, shellQuote(authKeys)),
 		fmt.Sprintf("chmod 700 %s", shellQuote(sshDir)),
 		fmt.Sprintf("chmod 600 %s", shellQuote(authKeys)),
 		fmt.Sprintf("chown -R %s:%s %s", shellQuote(username), shellQuote(username), shellQuote(sshDir)),
